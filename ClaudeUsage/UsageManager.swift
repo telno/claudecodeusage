@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import CommonCrypto
 import UserNotifications
 import WidgetKit
 
@@ -202,6 +203,165 @@ struct ClaudeProfile: Identifiable {
     }
 }
 
+/// Claude Desktop keeps its own login, separate from Claude Code's Keychain
+/// entries: an OAuth token cache in its config.json, encrypted with Electron
+/// safeStorage ("v10" + AES-128-CBC, key derived from the "Claude Safe
+/// Storage" Keychain password). The app keeps those tokens fresh while it runs,
+/// so for people who mostly use Desktop it is the login that actually works.
+enum ClaudeDesktopCredentials {
+    /// Pseudo Keychain service used as the profile id for the Desktop login
+    static let profileService = "Claude Desktop"
+
+    static let enabledKey = "desktopCredentials.enabled"
+    static var isEnabled: Bool {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: enabledKey) != nil else { return true }
+        return defaults.bool(forKey: enabledKey)
+    }
+
+    static var configURL: URL {
+        ClaudeConfigManager.homeDir
+            .appendingPathComponent("Library/Application Support/Claude/config.json")
+    }
+
+    /// Desktop is installed and has signed in at least once
+    static var isPresent: Bool {
+        guard let json = readConfig() else { return false }
+        return json["oauth:tokenCacheV2"] is String || json["oauth:tokenCache"] is String
+    }
+
+    private static func readConfig() -> [String: Any]? {
+        guard let data = try? Data(contentsOf: configURL) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    /// Derived safeStorage key, kept for the run so the Keychain is read once
+    nonisolated(unsafe) private static var cachedKey: Data?
+
+    /// OAuth access tokens from Desktop's cache, newest-expiring first. Field
+    /// names inside the cache aren't documented, so tokens are found by their
+    /// `sk-ant-oat` prefix wherever they sit.
+    static func accessTokens() throws -> [String] {
+        guard let json = readConfig() else { throw KeychainError.notLoggedIn }
+        let blobs = ["oauth:tokenCacheV2", "oauth:tokenCache"].compactMap { json[$0] as? String }
+        guard !blobs.isEmpty else { throw KeychainError.notLoggedIn }
+
+        let key = try safeStorageKey()
+        var found: [(token: String, expires: Double)] = []
+        for blob in blobs {
+            guard let raw = Data(base64Encoded: blob),
+                  let plain = decrypt(raw, key: key),
+                  let decoded = try? JSONSerialization.jsonObject(with: plain, options: [.fragmentsAllowed]) else { continue }
+            collectTokens(decoded, expires: 0, into: &found)
+        }
+        var seen = Set<String>()
+        let tokens = found.sorted { $0.expires > $1.expires }
+            .map(\.token)
+            .filter { seen.insert($0).inserted }
+        guard !tokens.isEmpty else { throw KeychainError.notLoggedIn }
+        return tokens
+    }
+
+    /// Walks the decrypted cache; an object's expiry field (if any) is attached
+    /// to the tokens found inside it, so the freshest can be tried first.
+    private static func collectTokens(_ node: Any, expires: Double, into found: inout [(token: String, expires: Double)]) {
+        switch node {
+        case let dict as [String: Any]:
+            var exp = expires
+            for (k, v) in dict where k.lowercased().contains("expire") {
+                if let n = (v as? NSNumber)?.doubleValue { exp = n }
+            }
+            for value in dict.values { collectTokens(value, expires: exp, into: &found) }
+        case let array as [Any]:
+            for value in array { collectTokens(value, expires: expires, into: &found) }
+        case let string as String where string.hasPrefix("sk-ant-oat"):
+            found.append((string, expires))
+        case let string as String where string.hasPrefix("{") || string.hasPrefix("["):
+            // Nested JSON-in-a-string
+            if let data = string.data(using: .utf8),
+               let inner = try? JSONSerialization.jsonObject(with: data) {
+                collectTokens(inner, expires: expires, into: &found)
+            }
+        default:
+            break
+        }
+    }
+
+    /// Reads the "Claude Safe Storage" password with the security CLI. The
+    /// first time, macOS asks whether `security` may read it; if the user
+    /// declines, Desktop lookup is switched off so the prompt doesn't repeat.
+    private static func safeStorageKey() throws -> Data {
+        if let cachedKey { return cachedKey }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        process.arguments = ["find-generic-password", "-s", "Claude Safe Storage", "-w"]
+        let pipe = Pipe()
+        let errorPipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = errorPipe
+        do {
+            try process.run()
+        } catch {
+            throw KeychainError.unexpectedError(status: -1)
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let errorString = String(data: errorPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        process.waitUntilExit()
+
+        guard process.terminationStatus == 0,
+              let password = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !password.isEmpty else {
+            if errorString.localizedCaseInsensitiveContains("cancel") {
+                UserDefaults.standard.set(false, forKey: enabledKey)
+                throw KeychainError.accessDenied
+            }
+            if errorString.contains("could not be found") { throw KeychainError.notLoggedIn }
+            throw KeychainError.securityCommandFailed(errorString.isEmpty ? "Exit code \(process.terminationStatus)" : errorString)
+        }
+
+        // Chromium/Electron on macOS: PBKDF2-SHA1, salt "saltysalt", 1003 rounds, 16-byte key
+        var key = Data(count: kCCKeySizeAES128)
+        let saltBytes = Array("saltysalt".utf8)
+        let status = key.withUnsafeMutableBytes { keyPtr in
+            CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2),
+                                 password, password.utf8.count,
+                                 saltBytes, saltBytes.count,
+                                 CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1), 1003,
+                                 keyPtr.bindMemory(to: UInt8.self).baseAddress, kCCKeySizeAES128)
+        }
+        guard status == kCCSuccess else { throw KeychainError.invalidData }
+        cachedKey = key
+        return key
+    }
+
+    /// "v10" + AES-128-CBC (PKCS7) with an IV of 16 spaces
+    private static func decrypt(_ blob: Data, key: Data) -> Data? {
+        guard blob.count > 3, blob.prefix(3) == Data("v10".utf8) else { return nil }
+        let cipher = blob.dropFirst(3)
+        let iv = Data(repeating: 0x20, count: kCCBlockSizeAES128)
+        var out = Data(count: cipher.count + kCCBlockSizeAES128)
+        var outLength = 0
+        let outCapacity = out.count
+        let status = out.withUnsafeMutableBytes { outPtr in
+            cipher.withUnsafeBytes { inPtr in
+                key.withUnsafeBytes { keyPtr in
+                    iv.withUnsafeBytes { ivPtr in
+                        CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                                CCOptions(kCCOptionPKCS7Padding),
+                                keyPtr.baseAddress, key.count, ivPtr.baseAddress,
+                                inPtr.baseAddress, cipher.count,
+                                outPtr.baseAddress, outCapacity, &outLength)
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        return out.prefix(outLength)
+    }
+}
+
 enum UpdateCheckSettings {
     static let enabledKey = "updateChecks.enabled"
     static let defaultEnabled = false
@@ -218,6 +378,8 @@ class UsageManager: ObservableObject {
     @Published var usage: UsageData?
     @Published var error: String?
     @Published var isLoading = false
+    /// True while a refresh is waiting out a 429 backoff before retrying
+    @Published var isRateLimited = false
     @Published var lastUpdated: Date?
     @Published var updateAvailable: String?
     @Published var updateDownloadURL: URL?
@@ -230,6 +392,10 @@ class UsageManager: ObservableObject {
 
     /// Email labels already resolved this run, keyed by Keychain service
     private var profileLabels: [String: String] = [:]
+
+    /// The Desktop cache token that last returned usage, tried first next time
+    /// (the cache also holds tokens the usage endpoint rejects)
+    private var desktopTokenHint: String?
 
     static let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.8.0"
     static let githubRepo = "richhickson/claudecodeusage"
@@ -281,22 +447,46 @@ class UsageManager: ObservableObject {
 
     func refresh() async {
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            isRateLimited = false
+        }
 
         let preferred = ClaudeConfigManager.keychainServices
         let services = await Task.detached { Self.discoverKeychainServices(preferred: preferred) }.value
 
         var newProfiles: [ClaudeProfile] = []
+        // Claude Desktop's login goes first when present: Desktop refreshes it
+        // while running, whereas Claude Code's Keychain copy goes stale if the
+        // CLI isn't used. Same-account duplicates collapse to the first live one.
+        if ClaudeDesktopCredentials.isEnabled,
+           await Task.detached(operation: { ClaudeDesktopCredentials.isPresent }).value {
+            newProfiles.append(await desktopProfile())
+        }
         for service in services {
             var profile = ClaudeProfile(service: service,
                                         label: profileLabels[service] ?? Self.fallbackLabel(service))
             do {
                 let token = try getClaudeCodeToken(service: service)
-                profile.usage = try await fetchUsageWithRetry(token: token)
-                if profileLabels[service] == nil,
-                   let email = await fetchProfileEmail(token: token) {
+                // Resolve the account first. An expired token stops here (the
+                // usage endpoint would answer 429 and trigger minutes of
+                // backoff), and if an earlier profile (usually Claude
+                // Desktop's) already has usage for this account, this login
+                // would only be collapsed away, so the usage call is skipped.
+                switch await lookUpProfile(token: token) {
+                case .email(let email):
                     profileLabels[service] = email
                     profile.label = email
+                case .unauthorized:
+                    throw UsageError.apiError(statusCode: 401)
+                case .unknown:
+                    break
+                }
+                let covered = profileLabels[service].map { email in
+                    newProfiles.contains { $0.usage != nil && profileLabels[$0.service] == email }
+                } ?? false
+                if !covered {
+                    profile.usage = try await fetchUsageWithRetry(token: token)
                 }
             } catch let keychainError as KeychainError {
                 // Keychain may not be readable right after boot/wake; retry the
@@ -325,6 +515,43 @@ class UsageManager: ObservableObject {
             WidgetUsageStore.save(usage, lastUpdated: refreshedAt)
             UsageNotificationScheduler.shared.evaluate(usage)
         }
+    }
+
+    /// Profile for Claude Desktop's login: tries each cached token, freshest
+    /// first, until one is accepted.
+    private func desktopProfile() async -> ClaudeProfile {
+        let service = ClaudeDesktopCredentials.profileService
+        var profile = ClaudeProfile(service: service,
+                                    label: profileLabels[service] ?? Self.fallbackLabel(service))
+        do {
+            var tokens = try await Task.detached { try ClaudeDesktopCredentials.accessTokens() }.value
+            if let hint = desktopTokenHint, let i = tokens.firstIndex(of: hint) {
+                tokens.insert(tokens.remove(at: i), at: 0)
+            }
+            var lastError: Error = KeychainError.notLoggedIn
+            for token in tokens {
+                do {
+                    profile.usage = try await fetchUsageWithRetry(token: token)
+                    desktopTokenHint = token
+                    if profileLabels[service] == nil,
+                       let email = await fetchProfileEmail(token: token) {
+                        profileLabels[service] = email
+                        profile.label = email
+                    }
+                    return profile
+                } catch {
+                    lastError = error
+                }
+            }
+            if let usageError = lastError as? UsageError, case .apiError(401) = usageError {
+                profile.error = "Claude Desktop's login has expired. Open Claude Desktop to refresh it."
+            } else {
+                profile.error = lastError.localizedDescription
+            }
+        } catch {
+            profile.error = error.localizedDescription
+        }
+        return profile
     }
 
     /// One tab per account: logins under several config dirs can share an email,
@@ -371,8 +598,11 @@ class UsageManager: ObservableObject {
     /// Usage fetch with retry on 429/5xx (exponential backoff) and network errors
     private func fetchUsageWithRetry(token: String, retriesRemaining: Int = 5, backoffSeconds: UInt64 = 2) async throws -> UsageData {
         do {
-            return try await fetchUsage(token: token)
+            let usage = try await fetchUsage(token: token)
+            isRateLimited = false
+            return usage
         } catch let usageError as UsageError where retriesRemaining > 0 && usageError.isRetryable {
+            if case .apiError(429) = usageError { isRateLimited = true }
             try? await Task.sleep(nanoseconds: backoffSeconds * 1_000_000_000)
             return try await fetchUsageWithRetry(token: token, retriesRemaining: retriesRemaining - 1, backoffSeconds: backoffSeconds * 2)
         } catch let urlError as URLError where retriesRemaining > 0 && urlError.isRetryable {
@@ -420,6 +650,7 @@ class UsageManager: ObservableObject {
     }
 
     private static func fallbackLabel(_ service: String) -> String {
+        if service == ClaudeDesktopCredentials.profileService { return "Claude Desktop" }
         if service == "Claude Code-credentials" { return "Default" }
         let suffix = service.replacingOccurrences(of: "Claude Code-credentials-", with: "")
         return "Profile \(suffix.prefix(8))"
@@ -427,6 +658,20 @@ class UsageManager: ObservableObject {
 
     /// Account email for a profile tab label, from /api/oauth/profile
     private func fetchProfileEmail(token: String) async -> String? {
+        if case .email(let email) = await lookUpProfile(token: token) { return email }
+        return nil
+    }
+
+    private enum ProfileLookup {
+        case email(String)
+        case unauthorized   // token expired or revoked
+        case unknown        // network error, rate limit, odd response
+    }
+
+    /// Account behind a token, from /api/oauth/profile. Also the reliable way to
+    /// spot a dead token: /api/oauth/usage answers 429 (not 401) for one, which
+    /// would otherwise send it into minutes of rate-limit backoff.
+    private func lookUpProfile(token: String) async -> ProfileLookup {
         var request = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/profile")!)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -435,10 +680,13 @@ class UsageManager: ObservableObject {
         request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
 
         guard let (data, response) = try? await urlSession.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
+              let status = (response as? HTTPURLResponse)?.statusCode else { return .unknown }
+        if status == 401 { return .unauthorized }
+        guard status == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let account = json["account"] as? [String: Any] else { return nil }
-        return account["email"] as? String
+              let account = json["account"] as? [String: Any],
+              let email = account["email"] as? String else { return .unknown }
+        return .email(email)
     }
 
     /// Get token from Claude Code's keychain using security CLI (avoids ACL prompt!)
@@ -672,7 +920,7 @@ enum KeychainError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notLoggedIn:
-            return "Not logged in to Claude Code"
+            return "Not logged in to Claude Desktop or Claude Code"
         case .accessDenied:
             return "Keychain access denied. Please allow access in System Settings."
         case .interactionNotAllowed:

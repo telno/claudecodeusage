@@ -100,6 +100,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             .sink { [weak self] _ in self?.updateStatusItem() }
             .store(in: &cancellables)
 
+        usageManager.$isRateLimited
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateStatusItem() }
+            .store(in: &cancellables)
+
         sessionMonitor.$sessions
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.updateStatusItem() }
@@ -179,7 +184,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             } else if usageManager.error != nil {
                 button.title = "\(bell)❌"
             } else {
-                button.title = "\(bell)⏳"
+                // Clock while waiting out a rate limit, hourglass otherwise
+                button.title = "\(bell)\(usageManager.isRateLimited ? "🕐" : "⏳")"
             }
             return
         }
@@ -221,7 +227,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         } else if usageManager.error != nil {
             text = "!"
         } else {
-            text = "…"
+            text = usageManager.isRateLimited ? "🕐" : "…"
         }
         if attentionCount > 0 {
             text = text.isEmpty ? attentionLabel : "\(attentionLabel) · \(text)"

@@ -17,6 +17,7 @@ struct UsageView: View {
     @State private var showingSettings = false
     @AppStorage(UsageNotificationSettings.enabledKey) private var notificationsEnabled = UsageNotificationSettings.defaultEnabled
     @AppStorage(UpdateCheckSettings.enabledKey) private var updateChecksEnabled = UpdateCheckSettings.defaultEnabled
+    @AppStorage(ClaudeDesktopCredentials.enabledKey) private var desktopCredentialsEnabled = true
     @StateObject private var config = ClaudeConfigManager()
     @State private var alertsEnabled = false
     @State private var menuBarStyle = MenuBarAppearance.style
@@ -234,12 +235,12 @@ struct UsageView: View {
                 Text("Not Signed In")
                     .font(.headline)
 
-                Text("This app uses credentials from Claude Code stored in the macOS Keychain.")
+                Text("This app uses the login from Claude Desktop or Claude Code, whichever it finds.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
 
-                Text("Please run `claude` in Terminal and log in first.")
+                Text("Sign in to Claude Desktop, or run `claude` in Terminal and log in.")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
@@ -277,6 +278,11 @@ struct UsageView: View {
             Text("Loading usage data...")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
+            if manager.isRateLimited {
+                Text("Retrying due to rate limit")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
         }
         .padding()
         .frame(maxWidth: .infinity)
@@ -450,6 +456,15 @@ struct UsageView: View {
             }
             .padding(.horizontal)
             .padding(.top, 8)
+
+            Toggle("Use Claude Desktop Login", isOn: $desktopCredentialsEnabled)
+                .toggleStyle(.checkbox)
+                .font(.caption)
+                .padding(.horizontal)
+                .help("Also read the login Claude Desktop keeps in its own app data. macOS asks once for access to \"Claude Safe Storage\".")
+                .onChange(of: desktopCredentialsEnabled) { _ in
+                    Task { await manager.refresh() }
+                }
 
             Toggle("Check for Updates", isOn: $updateChecksEnabled)
                 .toggleStyle(.checkbox)
